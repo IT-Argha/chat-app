@@ -130,7 +130,7 @@ document.addEventListener('click', e => {
   }
 });
 
-// ---------- Auth Tabs (Separate Login & Sign Up) ----------
+// ---------- Auth Tabs ----------
 $('tab-login').onclick = () => {
   $('tab-login').classList.add('active');
   $('tab-signup').classList.remove('active');
@@ -490,7 +490,7 @@ async function declineRequest(fromUid) {
   toast('Request declined.');
 }
 
-// ---------- Contacts (ONLY accepted contacts) ----------
+// ---------- Contacts ----------
 function watchContacts() {
   db.ref(`contacts/${currentUid}`).on('value', snap => {
     contactsMap = snap.val() || {};
@@ -543,7 +543,7 @@ function updateChatHeaderStatus() {
   $('chat-sub').textContent = uname ? `@${uname} • ${status}` : status;
 }
 
-// ---------- Chat Menu: Clear All & Export ----------
+// ---------- Chat Menu ----------
 $('btn-chat-menu').onclick = e => {
   e.stopPropagation();
   if (!currentChatUid) return toast('Please select a contact first.');
@@ -598,7 +598,7 @@ $('btn-export-chat').onclick = () => {
   toast('Chat exported successfully.');
 };
 
-// ---------- Chat, Seen Receipts, Edit & Permanent Delete ----------
+// ---------- Chat, Seen, Edit & Permanent Delete ----------
 function openChat(uid, name, username = '') {
   currentChatUid = uid;
   currentChatName = name;
@@ -1062,7 +1062,7 @@ function stopCallTimer() {
 }
 
 $('btn-mute').onclick = () => {
-  if (!localStream) return;
+  if (!localStream) return toast('Microphone stream not ready yet.');
   isMuted = !isMuted;
   localStream.getAudioTracks().forEach(t => { t.enabled = !isMuted; });
   $('btn-mute').textContent = isMuted ? '🔇 Unmute' : '🎙️ Mute';
@@ -1075,7 +1075,6 @@ $('btn-speaker').onclick = async () => {
   $('btn-speaker').textContent = isSpeakerOn ? '🔊 Speaker On' : '🔊 Speaker Off';
   $('btn-speaker').classList.toggle('active-toggle', isSpeakerOn);
 
-  // When loudspeaker is ON, turn off any proximity screen dimming
   if (isSpeakerOn) {
     $('proximity-overlay').classList.remove('active');
   }
@@ -1095,8 +1094,8 @@ $('btn-speaker').onclick = async () => {
   }
 
   toast(isSpeakerOn
-    ? 'Loudspeaker selected (browser audio routing applies).'
-    : 'Earpiece selected (browser audio routing applies).');
+    ? 'Loudspeaker selected (mobile browser hardware routing is limited).'
+    : 'Earpiece selected (mobile browser hardware routing is limited).');
 };
 
 // ---------- Calls ----------
@@ -1141,8 +1140,6 @@ async function startCall() {
     startProximityGuard();
     $('remote-audio').srcObject = remote;
     $('call-status').textContent = '🔊 In call';
-    $('btn-mute').classList.remove('hidden');
-    $('btn-speaker').classList.remove('hidden');
   });
 
   call.on('close', () => endCall());
@@ -1220,8 +1217,6 @@ $('btn-accept').onclick = async () => {
   $('btn-accept').style.display = 'none';
   $('btn-reject').style.display = 'none';
   $('btn-hangup').style.display = 'inline-block';
-  $('btn-mute').classList.remove('hidden');
-  $('btn-speaker').classList.remove('hidden');
   $('call-status').textContent = '🔊 Connecting...';
 
   pendingIncomingCall = null;
@@ -1253,8 +1248,6 @@ function showCallModal(state, name, status) {
   $('btn-accept').style.display = state === 'incoming' ? 'inline-block' : 'none';
   $('btn-reject').style.display = state === 'incoming' ? 'inline-block' : 'none';
   $('btn-hangup').style.display = state !== 'incoming' ? 'inline-block' : 'none';
-  $('btn-mute').classList.toggle('hidden', state !== 'in-call');
-  $('btn-speaker').classList.toggle('hidden', state !== 'in-call');
 }
 
 function endCall() {
