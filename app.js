@@ -12,17 +12,19 @@ let currentName = null;
 let currentUsername = null;
 let peer = null;
 let peerInitAttempts = 0;
+let peerFallbackUsed = false;
+let peerInitializing = false;
 const MAX_PEER_RETRIES = 3;
 
 const peerConnections = {};   // uid -> DataConnection
 let contactsMap = {};         // uid -> { username, name, addedAt }
-let usersCache = {};          // uid -> { name, username, online }
+let usersCache = {};          // uid -> { name, username, online, peerId }
 let currentChatUid = null;
 let currentChatName = null;
 let currentChatUsername = null;
 let historyRef = null;
-let currentMessages = {};     // key -> msg object (used for export/edit/delete)
-let selectedMsg = null;       // currently tapped message for edit/delete
+let currentMessages = {};     // key -> msg object
+let selectedMsg = null;
 const sentSeenAckIds = new Set();
 
 // Call state
@@ -33,11 +35,16 @@ let currentCallPeerName = null;
 let remoteStreamReceived = false;
 let callTimeoutId = null;
 let callStartedAt = null;
+let callTimerInterval = null;
 let callLoggedForSession = false;
 let pendingIncomingCall = null;
 let pendingIncomingFrom = null;
 let pendingIncomingName = null;
 let localStream = null;
+let isMuted = false;
+let isSpeakerOn = false;
+let wakeLockSentinel = null;
+let proximitySensor = null;
 
 // ---------- Helpers ----------
 const $ = id => document.getElementById(id);
@@ -60,6 +67,13 @@ function formatDuration(sec) {
   const s = total % 60;
   if (m > 0) return `${m}m ${s}s`;
   return `${s}s`;
+}
+
+function formatCallClock(sec) {
+  const total = Math.max(0, Math.floor(sec || 0));
+  const m = String(Math.floor(total / 60)).padStart(2, '0');
+  const s = String(total % 60).padStart(2, '0');
+  return `${m}:${s}`;
 }
 
 function formatSeenInfo(seenAt) {
@@ -101,6 +115,10 @@ function initials(name) {
 
 function setMobileChatOpen(open) {
   $('app-screen').classList.toggle('chat-open', Boolean(open));
+}
+
+function getRemotePeerId(uid) {
+  return usersCache[uid]?.peerId || ('u_' + uid);
 }
 
 // Close dropdown on outside click
@@ -209,8 +227,12 @@ auth.onAuthStateChanged(async user => {
     currentChatUsername = null;
     contactsMap = {};
     currentMessages = {};
+    peerFallbackUsed = false;
+    peerInitAttempts = 0;
     return;
   }
+
+  if (currentUid === user.uid && peer && !peer.destroyed) return;
 
   currentUid = user.uid;
   const snap = await db.ref(`users/${currentUid}`).once('value');
@@ -255,17 +277,27 @@ function watchUsersPresence() {
 }
 
 // ---------- PeerJS ----------
-function initPeer() {
-  if (peerInitAttempts >= MAX_PEER_RETRIES) {
+function initPeer(forceFallback = false) {
+  if (peerInitializing) return;
+  if (peerInitAttempts >= MAX_PEER_RETRIES && !forceFallback) {
     $('peer-status').textContent = '❌ PeerJS failed — please refresh the page';
     return;
   }
+
+  peerInitializing = true;
   peerInitAttempts++;
 
-  if (peer) { try { peer.destroy(); } catch {} peer = null; }
+  if (peer) {
+    try { peer.removeAllListeners?.(); } catch {}
+    try { peer.destroy(); } catch {}
+    peer = null;
+  }
   Object.keys(peerConnections).forEach(k => delete peerConnections[k]);
 
-  peer = new Peer('u_' + currentUid, {
+  const suffix = forceFallback ? `_m${Math.random().toString(36).slice(2, 6)}` : '';
+  const peerId = 'u_' + currentUid + suffix;
+
+  peer = new Peer(peerId, {
     config: {
       iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
@@ -274,13 +306,15 @@ function initPeer() {
     }
   });
 
-  peer.on('open', () => {
+  peer.on('open', openId => {
+    peerInitializing = false;
     peerInitAttempts = 0;
-    $('peer-status').textContent = '🟢 Connected';
+    $('peer-status').textContent = forceFallback ? '🟢 Connected (alt ID)' : '🟢 Connected';
+    db.ref(`users/${currentUid}/peerId`).set(openId).catch(() => {});
   });
 
   peer.on('connection', conn => {
-    const remoteUid = conn.peer.replace('u_', '');
+    const remoteUid = conn.peer.replace('u_', '').split('_')[0];
     peerConnections[remoteUid] = conn;
     conn.on('data', data => handleIncomingData(remoteUid, data));
     conn.on('close', () => { if (peerConnections[remoteUid] === conn) delete peerConnections[remoteUid]; });
@@ -290,10 +324,21 @@ function initPeer() {
   peer.on('call', handleIncomingCall);
 
   peer.on('error', err => {
+    peerInitializing = false;
     console.error('PeerJS error:', err);
-    if (err.type === 'unavailable-id') {
-      $('peer-status').textContent = '⚠️ ID in use — retrying...';
-      setTimeout(() => initPeer(), 3000);
+    const type = err?.type || '';
+
+    if (type === 'unavailable-id') {
+      $('peer-status').textContent = '⚠️ ID in use — switching ID...';
+      peerFallbackUsed = true;
+      setTimeout(() => initPeer(true), 1200);
+      return;
+    }
+
+    if (peerInitAttempts >= MAX_PEER_RETRIES) {
+      $('peer-status').textContent = '❌ PeerJS failed — please refresh the page';
+    } else {
+      $('peer-status').textContent = `⚠️ Peer error (${type || 'retry'})`;
     }
   });
 
@@ -311,7 +356,8 @@ function connectToPeer(toUid, timeoutMs = 4000) {
 
     if (!peer || peer.destroyed) return reject(new Error('Peer connection is not ready'));
 
-    const conn = peer.connect('u_' + toUid, { reliable: true });
+    const targetPeerId = getRemotePeerId(toUid);
+    const conn = peer.connect(targetPeerId, { reliable: true });
     const timer = setTimeout(() => {
       try { conn.close(); } catch {}
       reject(new Error('Connection timed out'));
@@ -660,7 +706,6 @@ async function sendMessage() {
   }
 }
 
-// Message Action Modal (Edit / Delete)
 $('btn-close-msg-action').onclick = () => $('msg-action-modal').classList.remove('active');
 $('btn-close-edit-msg').onclick = () => $('edit-msg-modal').classList.remove('active');
 
@@ -942,6 +987,118 @@ async function logCallInHistory(peerUid, text, missed = false) {
   }
 }
 
+// ---------- Wake Lock & Proximity Helpers ----------
+async function acquireWakeLock() {
+  try {
+    if ('wakeLock' in navigator && !wakeLockSentinel) {
+      wakeLockSentinel = await navigator.wakeLock.request('screen');
+    }
+  } catch {}
+}
+
+async function releaseWakeLock() {
+  try {
+    if (wakeLockSentinel) {
+      await wakeLockSentinel.release();
+      wakeLockSentinel = null;
+    }
+  } catch {}
+}
+
+function startProximityGuard() {
+  stopProximityGuard();
+  if (!('ProximitySensor' in window)) return;
+  try {
+    proximitySensor = new window.ProximitySensor();
+    proximitySensor.onreading = () => {
+      if (isSpeakerOn) {
+        $('proximity-overlay').classList.remove('active');
+        return;
+      }
+      if (proximitySensor.near && callState === 'in-call') {
+        $('proximity-overlay').classList.add('active');
+      } else {
+        $('proximity-overlay').classList.remove('active');
+      }
+    };
+    proximitySensor.start();
+  } catch {}
+}
+
+function stopProximityGuard() {
+  $('proximity-overlay').classList.remove('active');
+  if (proximitySensor) {
+    try { proximitySensor.stop(); } catch {}
+    proximitySensor = null;
+  }
+}
+
+$('btn-wake-screen').onclick = () => $('proximity-overlay').classList.remove('active');
+
+function resetCallControls() {
+  isMuted = false;
+  isSpeakerOn = false;
+  $('btn-mute').textContent = '🎙️ Mute';
+  $('btn-mute').classList.remove('active-toggle');
+  $('btn-speaker').textContent = '🔊 Speaker Off';
+  $('btn-speaker').classList.remove('active-toggle');
+  $('call-timer').textContent = '00:00';
+}
+
+function startCallTimer() {
+  stopCallTimer();
+  callStartedAt = Date.now();
+  callTimerInterval = setInterval(() => {
+    const sec = (Date.now() - callStartedAt) / 1000;
+    $('call-timer').textContent = formatCallClock(sec);
+  }, 1000);
+}
+
+function stopCallTimer() {
+  if (callTimerInterval) {
+    clearInterval(callTimerInterval);
+    callTimerInterval = null;
+  }
+}
+
+$('btn-mute').onclick = () => {
+  if (!localStream) return;
+  isMuted = !isMuted;
+  localStream.getAudioTracks().forEach(t => { t.enabled = !isMuted; });
+  $('btn-mute').textContent = isMuted ? '🔇 Unmute' : '🎙️ Mute';
+  $('btn-mute').classList.toggle('active-toggle', isMuted);
+  toast(isMuted ? 'Microphone muted.' : 'Microphone unmuted.');
+};
+
+$('btn-speaker').onclick = async () => {
+  isSpeakerOn = !isSpeakerOn;
+  $('btn-speaker').textContent = isSpeakerOn ? '🔊 Speaker On' : '🔊 Speaker Off';
+  $('btn-speaker').classList.toggle('active-toggle', isSpeakerOn);
+
+  // When loudspeaker is ON, turn off any proximity screen dimming
+  if (isSpeakerOn) {
+    $('proximity-overlay').classList.remove('active');
+  }
+
+  const audioEl = $('remote-audio');
+  if (typeof audioEl.setSinkId === 'function' && navigator.mediaDevices?.enumerateDevices) {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const outputs = devices.filter(d => d.kind === 'audiooutput');
+      const speaker = outputs.find(d => /speaker|loud/i.test(d.label));
+      const earpiece = outputs.find(d => /earpiece|receiver|handset/i.test(d.label));
+      const target = isSpeakerOn ? (speaker || outputs[0]) : (earpiece || outputs[0]);
+      if (target?.deviceId) await audioEl.setSinkId(target.deviceId);
+      toast(isSpeakerOn ? 'Loudspeaker enabled.' : 'Earpiece audio enabled.');
+      return;
+    } catch {}
+  }
+
+  toast(isSpeakerOn
+    ? 'Loudspeaker selected (browser audio routing applies).'
+    : 'Earpiece selected (browser audio routing applies).');
+};
+
 // ---------- Calls ----------
 $('btn-call').onclick = startCall;
 
@@ -953,6 +1110,7 @@ async function startCall() {
     if (!localStream) localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch { return toast('Microphone permission is required.'); }
 
+  resetCallControls();
   currentCallPeerUid = currentChatUid;
   currentCallPeerName = currentChatName;
   remoteStreamReceived = false;
@@ -969,17 +1127,22 @@ async function startCall() {
   }
 
   callState = 'calling';
-  const call = peer.call('u_' + currentChatUid, localStream);
+  const targetPeerId = getRemotePeerId(currentChatUid);
+  const call = peer.call(targetPeerId, localStream);
   currentCall = call;
 
+  acquireWakeLock();
   showCallModal('calling', currentChatName, 'Calling...');
 
   call.on('stream', remote => {
     remoteStreamReceived = true;
     callState = 'in-call';
-    callStartedAt = Date.now();
+    startCallTimer();
+    startProximityGuard();
     $('remote-audio').srcObject = remote;
     $('call-status').textContent = '🔊 In call';
+    $('btn-mute').classList.remove('hidden');
+    $('btn-speaker').classList.remove('hidden');
   });
 
   call.on('close', () => endCall());
@@ -997,9 +1160,10 @@ async function startCall() {
 }
 
 function handleIncomingCall(call) {
-  const remoteUid = call.peer.replace('u_', '');
+  const remoteUid = call.peer.replace('u_', '').split('_')[0];
   if (callState !== 'idle') { call.close(); return; }
 
+  resetCallControls();
   pendingIncomingCall = call;
   pendingIncomingFrom = remoteUid;
   callState = 'incoming';
@@ -1008,6 +1172,7 @@ function handleIncomingCall(call) {
 
   db.ref(`users/${remoteUid}`).once('value').then(snap => {
     pendingIncomingName = snap.val()?.name || remoteUid;
+    acquireWakeLock();
     showCallModal('incoming', pendingIncomingName, '📞 Incoming call');
   });
 
@@ -1018,6 +1183,8 @@ function handleIncomingCall(call) {
       pendingIncomingFrom = null;
       pendingIncomingName = null;
       callState = 'idle';
+      stopProximityGuard();
+      releaseWakeLock();
       $('call-modal').classList.remove('active');
     }
   });
@@ -1043,7 +1210,8 @@ $('btn-accept').onclick = async () => {
 
   currentCall.on('stream', remote => {
     remoteStreamReceived = true;
-    callStartedAt = Date.now();
+    startCallTimer();
+    startProximityGuard();
     $('remote-audio').srcObject = remote;
     $('call-status').textContent = '🔊 In call';
   });
@@ -1052,6 +1220,8 @@ $('btn-accept').onclick = async () => {
   $('btn-accept').style.display = 'none';
   $('btn-reject').style.display = 'none';
   $('btn-hangup').style.display = 'inline-block';
+  $('btn-mute').classList.remove('hidden');
+  $('btn-speaker').classList.remove('hidden');
   $('call-status').textContent = '🔊 Connecting...';
 
   pendingIncomingCall = null;
@@ -1068,6 +1238,8 @@ $('btn-reject').onclick = () => {
   pendingIncomingFrom = null;
   pendingIncomingName = null;
   callState = 'idle';
+  stopProximityGuard();
+  releaseWakeLock();
   $('call-modal').classList.remove('active');
 };
 
@@ -1075,14 +1247,21 @@ $('btn-hangup').onclick = () => endCall();
 
 function showCallModal(state, name, status) {
   $('call-modal').classList.add('active');
+  $('call-avatar').textContent = initials(name);
   $('call-peer-name').textContent = name;
   $('call-status').textContent = status;
   $('btn-accept').style.display = state === 'incoming' ? 'inline-block' : 'none';
   $('btn-reject').style.display = state === 'incoming' ? 'inline-block' : 'none';
   $('btn-hangup').style.display = state !== 'incoming' ? 'inline-block' : 'none';
+  $('btn-mute').classList.toggle('hidden', state !== 'in-call');
+  $('btn-speaker').classList.toggle('hidden', state !== 'in-call');
 }
 
 function endCall() {
+  stopCallTimer();
+  stopProximityGuard();
+  releaseWakeLock();
+
   if (currentCallPeerUid && !callLoggedForSession) {
     callLoggedForSession = true;
     if (remoteStreamReceived && callStartedAt) {
@@ -1093,6 +1272,11 @@ function endCall() {
       logCallInHistory(currentCallPeerUid, `📵 Missed outgoing call to ${currentCallPeerName || 'User'}`, true);
     }
   }
+
+  if (localStream) {
+    localStream.getAudioTracks().forEach(t => { t.enabled = true; });
+  }
+  resetCallControls();
 
   callState = 'idle';
   if (callTimeoutId) { clearTimeout(callTimeoutId); callTimeoutId = null; }
