@@ -99,6 +99,7 @@
     .btn.danger:hover { background: #b91c1c; }
     .btn.ghost { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); }
     .btn.ghost:hover { background: #2d3d54; }
+    .btn.active-toggle { background: #f59e0b; color: #0b1120; }
     .btn.sm { padding: 7px 11px; font-size: 12px; border-radius: 8px; }
 
     #auth-error { color: #f87171; font-size: 13px; margin-top: 12px; text-align: center; min-height: 18px; }
@@ -285,7 +286,7 @@
     .modal {
       position: fixed;
       inset: 0;
-      background: rgba(0,0,0,.78);
+      background: rgba(0,0,0,.82);
       display: none;
       align-items: center;
       justify-content: center;
@@ -322,12 +323,52 @@
     .request-actions { display: flex; gap: 6px; flex-shrink: 0; }
     .action-stack { display: flex; flex-direction: column; gap: 8px; }
 
-    /* Call Modal */
-    .call-box { text-align: center; padding: 30px 22px; }
-    #call-peer-name { font-size: 20px; }
+    /* Normal Phone-Style Call UI */
+    .call-box {
+      text-align: center;
+      padding: 32px 24px;
+      background: linear-gradient(180deg, #172554 0%, var(--panel) 55%);
+      gap: 16px;
+    }
+    .call-avatar {
+      width: 78px;
+      height: 78px;
+      border-radius: 50%;
+      margin: 0 auto;
+      background: linear-gradient(135deg, #2563eb, #16a34a);
+      display: grid;
+      place-items: center;
+      font-size: 26px;
+      font-weight: 700;
+      box-shadow: 0 0 0 8px rgba(59, 130, 246, 0.16);
+    }
+    #call-peer-name { font-size: 22px; }
     #call-status { color: var(--muted); font-size: 14px; }
-    .call-actions { display: flex; gap: 10px; justify-content: center; margin-top: 8px; }
-    .call-actions button { display: none; }
+    #call-timer { font-size: 15px; font-weight: 600; color: #cbd5e1; letter-spacing: 1px; }
+    .call-controls {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .call-controls button.hidden { display: none; }
+    .call-actions { display: flex; gap: 12px; justify-content: center; margin-top: 6px; }
+    .call-actions button { display: none; min-width: 118px; }
+
+    /* Proximity / Pocket Dim Overlay (disabled when loudspeaker is ON) */
+    #proximity-overlay {
+      position: fixed;
+      inset: 0;
+      background: #000;
+      z-index: 3000;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 10px;
+      color: #64748b;
+      font-size: 13px;
+    }
+    #proximity-overlay.active { display: flex; }
 
     /* Toast */
     .toast {
@@ -491,17 +532,31 @@
     </div>
   </div>
 
-  <!-- Call Modal -->
+  <!-- Normal Call Modal -->
   <div id="call-modal" class="modal">
     <div class="modal-box call-box">
+      <div id="call-avatar" class="call-avatar">U</div>
       <h3 id="call-peer-name"></h3>
       <p id="call-status"></p>
+      <div id="call-timer">00:00</div>
+
+      <div class="call-controls">
+        <button id="btn-mute" class="btn ghost hidden" type="button">🎙️ Mute</button>
+        <button id="btn-speaker" class="btn ghost hidden" type="button">🔊 Speaker Off</button>
+      </div>
+
       <div class="call-actions">
         <button id="btn-accept" class="btn success" type="button">Accept</button>
         <button id="btn-reject" class="btn danger" type="button">Reject</button>
         <button id="btn-hangup" class="btn danger" type="button">Hang Up</button>
       </div>
     </div>
+  </div>
+
+  <!-- Screen Dim Overlay (only active in earpiece mode if proximity sensor fires) -->
+  <div id="proximity-overlay">
+    <div>Screen dimmed for call</div>
+    <button id="btn-wake-screen" class="btn ghost sm" type="button">Tap to wake</button>
   </div>
 
   <audio id="remote-audio" autoplay playsinline></audio>
