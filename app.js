@@ -27,6 +27,9 @@ let currentMessages = {};     // key -> msg object
 let selectedMsg = null;
 const sentSeenAckIds = new Set();
 
+const baseTitle = document.title || 'P2P Messenger';
+let unreadCount = 0;
+
 // Call state
 let callState = 'idle';       // idle | calling | incoming | in-call
 let currentCall = null;
@@ -96,10 +99,49 @@ function toast(message) {
   }, 3200);
 }
 
-function notify(message) {
+function playBeep() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = 880;
+    gain.gain.value = 0.04;
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    setTimeout(() => { osc.stop(); ctx.close(); }, 140);
+  } catch {}
+}
+
+function notify(message, fromUid = null) {
   toast(message);
-  if ('Notification' in window && Notification.permission === 'granted') {
-    try { new Notification('P2P Messenger', { body: message }); } catch {}
+
+  const shouldAlert = document.hidden || (fromUid && fromUid !== currentChatUid);
+  if (shouldAlert) {
+    unreadCount++;
+    document.title = `(${unreadCount}) ${baseTitle}`;
+    playBeep();
+  }
+
+  if ('Notification' in window && Notification.permission === 'granted' && shouldAlert) {
+    try {
+      const n = new Notification('P2P Messenger', {
+        body: message,
+        tag: fromUid ? `chat_${fromUid}` : 'p2p_msg',
+        renotify: true
+      });
+      n.onclick = () => {
+        window.focus();
+        if (fromUid && contactsMap[fromUid]) {
+          const info = contactsMap[fromUid];
+          openChat(fromUid, usersCache[fromUid]?.name || info.name, info.username || '');
+        }
+        n.close();
+      };
+    } catch {}
   }
 }
 
@@ -229,6 +271,8 @@ auth.onAuthStateChanged(async user => {
     currentMessages = {};
     peerFallbackUsed = false;
     peerInitAttempts = 0;
+    unreadCount = 0;
+    document.title = baseTitle;
     return;
   }
 
@@ -389,13 +433,17 @@ async function sendControlPacket(toUid, packet) {
 
 // ---------- Add Contact & Friend Requests ----------
 $('btn-open-add-contact').onclick = () => {
+  requestNotificationPermission();
   $('add-username-input').value = '';
   $('add-contact-modal').classList.add('active');
   $('add-username-input').focus();
 };
 $('btn-close-add').onclick = () => $('add-contact-modal').classList.remove('active');
 
-$('btn-open-requests').onclick = () => $('requests-modal').classList.add('active');
+$('btn-open-requests').onclick = () => {
+  requestNotificationPermission();
+  $('requests-modal').classList.add('active');
+};
 $('btn-close-requests').onclick = () => $('requests-modal').classList.remove('active');
 
 $('btn-send-request').onclick = async () => {
@@ -600,10 +648,13 @@ $('btn-export-chat').onclick = () => {
 
 // ---------- Chat, Seen, Edit & Permanent Delete ----------
 function openChat(uid, name, username = '') {
+  requestNotificationPermission();
   currentChatUid = uid;
   currentChatName = name;
   currentChatUsername = username;
   currentMessages = {};
+  unreadCount = 0;
+  document.title = baseTitle;
 
   $('chat-title').textContent = name;
   updateChatHeaderStatus();
@@ -654,6 +705,8 @@ $('btn-back').onclick = () => {
 };
 
 window.addEventListener('focus', () => {
+  unreadCount = 0;
+  document.title = baseTitle;
   if (!currentChatUid || document.hidden) return;
   document.querySelectorAll('.msg.theirs[data-unseen="1"]').forEach(el => {
     markMessageAsSeen({
@@ -670,6 +723,7 @@ $('message-input').addEventListener('keydown', e => {
 });
 
 async function sendMessage() {
+  requestNotificationPermission();
   if (!currentChatUid) return toast('Please select a contact first.');
   if (!contactsMap[currentChatUid]) return toast('You can only message accepted contacts.');
 
@@ -865,7 +919,7 @@ function handleIncomingData(fromUid, data) {
   if (currentChatUid === fromUid && !document.hidden) {
     markMessageAsSeen(incomingMsg);
   } else {
-    notify(`${data.from_name}: ${data.text}`);
+    notify(`${data.from_name}: ${data.text}`, fromUid);
   }
 }
 
@@ -905,7 +959,7 @@ function watchIncomingMessages() {
     if (currentChatUid === msg.from_uid && !document.hidden) {
       markMessageAsSeen(msg);
     } else {
-      notify(`${msg.from_name}: ${msg.text}`);
+      notify(`${msg.from_name}: ${msg.text}`, msg.from_uid);
     }
   });
 }
@@ -1102,6 +1156,7 @@ $('btn-speaker').onclick = async () => {
 $('btn-call').onclick = startCall;
 
 async function startCall() {
+  requestNotificationPermission();
   if (!currentChatUid) return toast('Please select a contact first.');
   if (callState !== 'idle') return toast('You are already in a call.');
 
@@ -1171,6 +1226,7 @@ function handleIncomingCall(call) {
     pendingIncomingName = snap.val()?.name || remoteUid;
     acquireWakeLock();
     showCallModal('incoming', pendingIncomingName, '📞 Incoming call');
+    notify(`📞 Incoming call from ${pendingIncomingName}`, remoteUid);
   });
 
   call.on('close', () => {
@@ -1188,6 +1244,7 @@ function handleIncomingCall(call) {
 }
 
 $('btn-accept').onclick = async () => {
+  requestNotificationPermission();
   if (!pendingIncomingCall) return;
   try {
     if (!localStream) localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -1313,13 +1370,13 @@ function watchMissedCalls() {
     if (c.from_uid) {
       logCallInHistory(c.from_uid, `📵 Missed call from ${c.from_name || 'Unknown'}`, true);
     }
-    notify(`📞 Missed call from ${c.from_name || 'Unknown'}`);
+    notify(`📞 Missed call from ${c.from_name || 'Unknown'}`, c.from_uid || null);
   });
 }
 
 // ---------- Notification ----------
 function requestNotificationPermission() {
   if ('Notification' in window && Notification.permission === 'default') {
-    Notification.requestPermission();
+    Notification.requestPermission().catch(() => {});
   }
 }
