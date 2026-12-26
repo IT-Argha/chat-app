@@ -26,6 +26,7 @@ let historyRef = null;
 let currentMessages = {};     // key -> msg object
 let selectedMsg = null;
 const sentSeenAckIds = new Set();
+const processedMsgIds = new Set();
 
 const baseTitle = document.title || 'P2P Messenger';
 let unreadCount = 0;
@@ -308,6 +309,7 @@ function setupPresence() {
     if (snap.val() === true) {
       statusRef.onDisconnect().set(false);
       statusRef.set(true);
+      flushUndeliveredOutbox().catch(() => {});
     }
   });
 }
@@ -317,6 +319,7 @@ function watchUsersPresence() {
     usersCache = snap.val() || {};
     renderContactsList();
     updateChatHeaderStatus();
+    flushUndeliveredOutbox().catch(() => {});
   });
 }
 
@@ -355,6 +358,7 @@ function initPeer(forceFallback = false) {
     peerInitAttempts = 0;
     $('peer-status').textContent = forceFallback ? '🟢 Connected (alt ID)' : '🟢 Connected';
     db.ref(`users/${currentUid}/peerId`).set(openId).catch(() => {});
+    flushUndeliveredOutbox().catch(() => {});
   });
 
   peer.on('connection', conn => {
@@ -392,13 +396,13 @@ function initPeer(forceFallback = false) {
   });
 }
 
-function connectToPeer(toUid, timeoutMs = 4000) {
+function connectToPeer(toUid, timeoutMs = 3000) {
   return new Promise((resolve, reject) => {
     const existing = peerConnections[toUid];
     if (existing && existing.open) return resolve(existing);
     if (existing && !existing.open) delete peerConnections[toUid];
 
-    if (!peer || peer.destroyed) return reject(new Error('Peer connection is not ready'));
+    if (!peer || peer.destroyed || !peer.open) return reject(new Error('Peer connection is not ready'));
 
     const targetPeerId = getRemotePeerId(toUid);
     const conn = peer.connect(targetPeerId, { reliable: true });
@@ -426,7 +430,12 @@ async function sendControlPacket(toUid, packet) {
     conn.send(packet);
   } catch {
     try {
-      await db.ref(`messages/${toUid}`).push(packet);
+      const key = packet.msgId ? `${packet.type}_${packet.msgId}` : undefined;
+      if (key) {
+        await db.ref(`messages/${toUid}/${key}`).set(packet);
+      } else {
+        await db.ref(`messages/${toUid}`).push(packet);
+      }
     } catch {}
   }
 }
@@ -722,6 +731,44 @@ $('message-input').addEventListener('keydown', e => {
   if (e.key === 'Enter') sendMessage();
 });
 
+async function deliverMessageReliable(toUid, msg, histEntryRef) {
+  let p2pSent = false;
+  try {
+    const conn = await connectToPeer(toUid, 2500);
+    conn.send({ type: 'message', ...msg });
+    p2pSent = true;
+  } catch {
+    p2pSent = false;
+  }
+
+  // Always write to recipient inbox when P2P isn't confirmed open, so offline peers receive it
+  if (!p2pSent) {
+    try {
+      await db.ref(`messages/${toUid}/${msg.msgId}`).set({ ...msg, type: 'message' });
+      if (histEntryRef) await histEntryRef.update({ queued: true });
+    } catch (err) {
+      console.error('Inbox queue failed:', err);
+    }
+  }
+}
+
+async function flushUndeliveredOutbox() {
+  if (!currentUid || !peer || !peer.open) return;
+  const contactIds = Object.keys(contactsMap);
+
+  for (const peerUid of contactIds) {
+    if (!usersCache[peerUid]?.online) continue;
+    const histSnap = await db.ref(`history/${currentUid}/${peerUid}`).once('value');
+    const entries = histSnap.val() || {};
+
+    for (const [key, msg] of Object.entries(entries)) {
+      if (!msg || msg.kind === 'call' || msg.from_uid !== currentUid) continue;
+      if (msg.delivered || msg.seenAt || !msg.msgId) continue;
+      await deliverMessageReliable(peerUid, msg, db.ref(`history/${currentUid}/${peerUid}/${key}`));
+    }
+  }
+}
+
 async function sendMessage() {
   requestNotificationPermission();
   if (!currentChatUid) return toast('Please select a contact first.');
@@ -740,24 +787,16 @@ async function sendMessage() {
     text,
     timestamp: Date.now(),
     delivered: false,
+    queued: false,
     seenAt: null,
     edited: false,
     deleted: false
   };
 
   const histEntryRef = await db.ref(`history/${currentUid}/${currentChatUid}`).push(msg);
+  processedMsgIds.add(msgId);
 
-  try {
-    const conn = await connectToPeer(currentChatUid, 3000);
-    conn.send({ type: 'message', ...msg });
-    await histEntryRef.update({ delivered: true });
-  } catch {
-    try {
-      await db.ref(`messages/${currentChatUid}`).push({ ...msg, type: 'message' });
-    } catch (dbErr) {
-      console.error('Fallback save failed:', dbErr);
-    }
-  }
+  await deliverMessageReliable(currentChatUid, msg, histEntryRef);
 }
 
 $('btn-close-msg-action').onclick = () => $('msg-action-modal').classList.remove('active');
@@ -767,8 +806,12 @@ function openMessageActionModal(msg) {
   selectedMsg = msg;
   if (msg.seenAt) {
     $('msg-action-info').textContent = formatSeenInfo(msg.seenAt);
+  } else if (msg.delivered) {
+    $('msg-action-info').textContent = 'Delivered — not seen yet';
+  } else if (msg.queued) {
+    $('msg-action-info').textContent = 'Queued — waiting for recipient to come online';
   } else {
-    $('msg-action-info').textContent = msg.delivered ? 'Delivered — not seen yet' : 'Sent — waiting for delivery';
+    $('msg-action-info').textContent = 'Sent — waiting for delivery';
   }
   $('btn-msg-edit').style.display = 'block';
   $('msg-action-modal').classList.add('active');
@@ -851,6 +894,17 @@ async function applyDeleteMessage(senderUid, msgId) {
   });
 }
 
+async function applyDeliveredAck(senderUid, msgId) {
+  if (!msgId) return;
+  const snap = await db.ref(`history/${currentUid}/${senderUid}`)
+    .orderByChild('msgId')
+    .equalTo(msgId)
+    .once('value');
+  snap.forEach(child => {
+    child.ref.update({ delivered: true }).catch(() => {});
+  });
+}
+
 async function markMessageAsSeen(msg) {
   if (!msg || !msg.msgId || !msg.from_uid) return;
   const seenAt = Date.now();
@@ -885,29 +939,37 @@ async function applySeenReceipt(senderUid, msgId, seenAt) {
   });
 }
 
-function handleIncomingData(fromUid, data) {
-  if (!data) return;
+function handleIncomingPayload(payload, fallbackFromUid = null) {
+  if (!payload) return;
+  const fromUid = payload.from_uid || payload.by_uid || fallbackFromUid;
 
-  if (data.type === 'seen') {
-    applySeenReceipt(fromUid, data.msgId, data.seenAt || Date.now());
+  if (payload.type === 'delivered_ack') {
+    applyDeliveredAck(fromUid, payload.msgId);
     return;
   }
-  if (data.type === 'edit') {
-    applyEditMessage(fromUid, data.msgId, data.text, data.editedAt || Date.now());
+  if (payload.type === 'seen') {
+    applySeenReceipt(fromUid, payload.msgId, payload.seenAt || Date.now());
     return;
   }
-  if (data.type === 'delete') {
-    applyDeleteMessage(fromUid, data.msgId);
+  if (payload.type === 'edit') {
+    applyEditMessage(fromUid, payload.msgId, payload.text, payload.editedAt || Date.now());
     return;
   }
-  if (data.type !== 'message') return;
+  if (payload.type === 'delete') {
+    applyDeleteMessage(fromUid, payload.msgId);
+    return;
+  }
+
+  const msgId = payload.msgId || `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  if (processedMsgIds.has(msgId)) return;
+  processedMsgIds.add(msgId);
 
   const incomingMsg = {
-    msgId: data.msgId || `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    msgId,
     from_uid: fromUid,
-    from_name: data.from_name,
-    text: data.text,
-    timestamp: data.timestamp || Date.now(),
+    from_name: payload.from_name || 'User',
+    text: payload.text,
+    timestamp: payload.timestamp || Date.now(),
     delivered: true,
     seenAt: null,
     edited: false,
@@ -916,52 +978,40 @@ function handleIncomingData(fromUid, data) {
 
   db.ref(`history/${currentUid}/${fromUid}`).push(incomingMsg);
 
+  sendControlPacket(fromUid, {
+    type: 'delivered_ack',
+    by_uid: currentUid,
+    msgId
+  });
+
   if (currentChatUid === fromUid && !document.hidden) {
     markMessageAsSeen(incomingMsg);
   } else {
-    notify(`${data.from_name}: ${data.text}`, fromUid);
+    notify(`${incomingMsg.from_name}: ${incomingMsg.text}`, fromUid);
   }
 }
 
+function handleIncomingData(fromUid, data) {
+  if (!data) return;
+  handleIncomingPayload(data, fromUid);
+}
+
 function watchIncomingMessages() {
-  db.ref(`messages/${currentUid}`).on('child_added', snap => {
+  const inboxRef = db.ref(`messages/${currentUid}`);
+  inboxRef.off();
+
+  const processSnap = snap => {
     const payload = snap.val();
-    snap.ref.remove().catch(() => {});
     if (!payload) return;
+    handleIncomingPayload(payload);
+    snap.ref.remove().catch(() => {});
+  };
 
-    if (payload.type === 'seen') {
-      applySeenReceipt(payload.by_uid, payload.msgId, payload.seenAt || Date.now());
-      return;
-    }
-    if (payload.type === 'edit') {
-      applyEditMessage(payload.by_uid, payload.msgId, payload.text, payload.editedAt || Date.now());
-      return;
-    }
-    if (payload.type === 'delete') {
-      applyDeleteMessage(payload.by_uid, payload.msgId);
-      return;
-    }
-
-    const msg = {
-      msgId: payload.msgId || `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-      from_uid: payload.from_uid,
-      from_name: payload.from_name,
-      text: payload.text,
-      timestamp: payload.timestamp || Date.now(),
-      delivered: true,
-      seenAt: null,
-      edited: false,
-      deleted: false
-    };
-
-    db.ref(`history/${currentUid}/${msg.from_uid}`).push(msg);
-
-    if (currentChatUid === msg.from_uid && !document.hidden) {
-      markMessageAsSeen(msg);
-    } else {
-      notify(`${msg.from_name}: ${msg.text}`, msg.from_uid);
-    }
+  inboxRef.once('value').then(snap => {
+    snap.forEach(processSnap);
   });
+
+  inboxRef.on('child_added', processSnap);
 }
 
 function upsertMessageBubble(msg) {
@@ -998,9 +1048,11 @@ function upsertMessageBubble(msg) {
   if (mine) {
     const isSeen = Boolean(msg.seenAt);
     const ticks = isSeen ? '✓✓' : (msg.delivered ? '✓✓' : '✓');
-    const seenText = isSeen ? formatSeenInfo(msg.seenAt) : (msg.delivered ? 'Delivered' : 'Sent');
+    const statusText = isSeen
+      ? formatSeenInfo(msg.seenAt)
+      : (msg.delivered ? 'Delivered' : (msg.queued ? 'Queued' : 'Sent'));
     statusHtml = `
-      <span class="seen-label">${escapeHtml(seenText)}</span>
+      <span class="seen-label">${escapeHtml(statusText)}</span>
       <span class="ticks ${isSeen ? 'seen' : ''}">${ticks}</span>
     `;
   }
