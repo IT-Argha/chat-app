@@ -1,0 +1,1148 @@
+// ============================================
+// P2P Messenger — Main App Logic
+// ============================================
+
+firebase.initializeApp(firebaseConfig);
+const auth = firebase.auth();
+const db = firebase.database();
+
+// ---------- Global state ----------
+let currentUid = null;
+let currentName = null;
+let currentUsername = null;
+let peer = null;
+let peerInitAttempts = 0;
+const MAX_PEER_RETRIES = 3;
+
+const peerConnections = {};   // uid -> DataConnection
+let contactsMap = {};         // uid -> { username, name, addedAt }
+let usersCache = {};          // uid -> { name, username, online }
+let currentChatUid = null;
+let currentChatName = null;
+let currentChatUsername = null;
+let historyRef = null;
+let currentMessages = {};     // key -> msg object (used for export/edit/delete)
+let selectedMsg = null;       // currently tapped message for edit/delete
+const sentSeenAckIds = new Set();
+
+// Call state
+let callState = 'idle';       // idle | calling | incoming | in-call
+let currentCall = null;
+let currentCallPeerUid = null;
+let currentCallPeerName = null;
+let remoteStreamReceived = false;
+let callTimeoutId = null;
+let callStartedAt = null;
+let callLoggedForSession = false;
+let pendingIncomingCall = null;
+let pendingIncomingFrom = null;
+let pendingIncomingName = null;
+let localStream = null;
+
+// ---------- Helpers ----------
+const $ = id => document.getElementById(id);
+
+function normalizeUsername(raw) {
+  return String(raw || '').trim().toLowerCase().replace(/^@+/, '');
+}
+
+function isValidUsername(u) {
+  return /^[a-z0-9_]{3,20}$/.test(u);
+}
+
+function formatTime(ts) {
+  return new Date(ts || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatDuration(sec) {
+  const total = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function formatSeenInfo(seenAt) {
+  if (!seenAt) return '';
+  const d = new Date(seenAt);
+  const isToday = d.toDateString() === new Date().toDateString();
+  const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return isToday ? `Seen ${timeStr}` : `Seen ${d.toLocaleDateString()} ${timeStr}`;
+}
+
+function toast(message) {
+  const t = document.createElement('div');
+  t.className = 'toast';
+  t.textContent = message;
+  document.body.appendChild(t);
+  setTimeout(() => {
+    t.style.opacity = '0';
+    t.style.transition = 'opacity .3s';
+    setTimeout(() => t.remove(), 300);
+  }, 3200);
+}
+
+function notify(message) {
+  toast(message);
+  if ('Notification' in window && Notification.permission === 'granted') {
+    try { new Notification('P2P Messenger', { body: message }); } catch {}
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => (
+    { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]
+  ));
+}
+
+function initials(name) {
+  return (name || '?').trim().slice(0, 2).toUpperCase();
+}
+
+function setMobileChatOpen(open) {
+  $('app-screen').classList.toggle('chat-open', Boolean(open));
+}
+
+// Close dropdown on outside click
+document.addEventListener('click', e => {
+  const menu = $('chat-menu-dropdown');
+  const btn = $('btn-chat-menu');
+  if (!menu.contains(e.target) && !btn.contains(e.target)) {
+    menu.classList.remove('active');
+  }
+});
+
+// ---------- Auth Tabs (Separate Login & Sign Up) ----------
+$('tab-login').onclick = () => {
+  $('tab-login').classList.add('active');
+  $('tab-signup').classList.remove('active');
+  $('form-login').classList.add('active');
+  $('form-signup').classList.remove('active');
+  $('auth-error').textContent = '';
+};
+
+$('tab-signup').onclick = () => {
+  $('tab-signup').classList.add('active');
+  $('tab-login').classList.remove('active');
+  $('form-signup').classList.add('active');
+  $('form-login').classList.remove('active');
+  $('auth-error').textContent = '';
+};
+
+$('form-login').onsubmit = async e => {
+  e.preventDefault();
+  const email = $('login-email').value.trim();
+  const password = $('login-password').value;
+  $('auth-error').textContent = '';
+  try {
+    await auth.signInWithEmailAndPassword(email, password);
+  } catch (err) {
+    $('auth-error').textContent = err.message;
+  }
+};
+
+$('form-signup').onsubmit = async e => {
+  e.preventDefault();
+  const name = $('signup-name').value.trim();
+  const username = normalizeUsername($('signup-username').value);
+  const email = $('signup-email').value.trim();
+  const password = $('signup-password').value;
+
+  if (!name) return ($('auth-error').textContent = 'Full name is required.');
+  if (!isValidUsername(username)) {
+    return ($('auth-error').textContent = 'Username must be 3-20 characters using only a-z, 0-9, and _.');
+  }
+  if (password.length < 6) {
+    return ($('auth-error').textContent = 'Password must be at least 6 characters long.');
+  }
+
+  $('auth-error').textContent = '';
+  let cred = null;
+
+  try {
+    cred = await auth.createUserWithEmailAndPassword(email, password);
+    const uid = cred.user.uid;
+
+    const unameRef = db.ref(`usernames/${username}`);
+    const tx = await unameRef.transaction(curr => {
+      if (curr === null) return uid;
+      return;
+    });
+
+    if (!tx.committed) {
+      await cred.user.delete().catch(() => {});
+      $('auth-error').textContent = 'This username is already taken. Please try another one.';
+      return;
+    }
+
+    await db.ref(`users/${uid}`).set({
+      name,
+      username,
+      email,
+      online: true,
+      createdAt: Date.now()
+    });
+  } catch (err) {
+    if (cred?.user) await cred.user.delete().catch(() => {});
+    $('auth-error').textContent = err.message;
+  }
+};
+
+$('btn-logout').onclick = async () => {
+  if (currentUid) {
+    try { await db.ref(`users/${currentUid}/online`).set(false); } catch {}
+  }
+  if (peer) { try { peer.destroy(); } catch {} peer = null; }
+  await auth.signOut();
+};
+
+auth.onAuthStateChanged(async user => {
+  if (!user) {
+    if (historyRef) { historyRef.off(); historyRef = null; }
+    $('auth-screen').style.display = 'flex';
+    $('app-screen').classList.remove('active', 'chat-open');
+    currentUid = null;
+    currentName = null;
+    currentUsername = null;
+    currentChatUid = null;
+    currentChatName = null;
+    currentChatUsername = null;
+    contactsMap = {};
+    currentMessages = {};
+    return;
+  }
+
+  currentUid = user.uid;
+  const snap = await db.ref(`users/${currentUid}`).once('value');
+  const profile = snap.val() || {};
+  currentName = profile.name || user.email;
+
+  const emailHandle = (user.email || '').split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '');
+  currentUsername = profile.username || emailHandle;
+
+  $('auth-screen').style.display = 'none';
+  $('app-screen').classList.add('active');
+  $('my-name').textContent = user.email || currentName;
+  $('my-username').textContent = currentUsername ? `@${currentUsername}` : '';
+
+  requestNotificationPermission();
+  setupPresence();
+  initPeer();
+  watchUsersPresence();
+  watchContacts();
+  watchFriendRequests();
+  watchIncomingMessages();
+  watchMissedCalls();
+});
+
+// ---------- Presence ----------
+function setupPresence() {
+  const statusRef = db.ref(`users/${currentUid}/online`);
+  db.ref('.info/connected').on('value', snap => {
+    if (snap.val() === true) {
+      statusRef.onDisconnect().set(false);
+      statusRef.set(true);
+    }
+  });
+}
+
+function watchUsersPresence() {
+  db.ref('users').on('value', snap => {
+    usersCache = snap.val() || {};
+    renderContactsList();
+    updateChatHeaderStatus();
+  });
+}
+
+// ---------- PeerJS ----------
+function initPeer() {
+  if (peerInitAttempts >= MAX_PEER_RETRIES) {
+    $('peer-status').textContent = '❌ PeerJS failed — please refresh the page';
+    return;
+  }
+  peerInitAttempts++;
+
+  if (peer) { try { peer.destroy(); } catch {} peer = null; }
+  Object.keys(peerConnections).forEach(k => delete peerConnections[k]);
+
+  peer = new Peer('u_' + currentUid, {
+    config: {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' }
+      ]
+    }
+  });
+
+  peer.on('open', () => {
+    peerInitAttempts = 0;
+    $('peer-status').textContent = '🟢 Connected';
+  });
+
+  peer.on('connection', conn => {
+    const remoteUid = conn.peer.replace('u_', '');
+    peerConnections[remoteUid] = conn;
+    conn.on('data', data => handleIncomingData(remoteUid, data));
+    conn.on('close', () => { if (peerConnections[remoteUid] === conn) delete peerConnections[remoteUid]; });
+    conn.on('error', () => { if (peerConnections[remoteUid] === conn) delete peerConnections[remoteUid]; });
+  });
+
+  peer.on('call', handleIncomingCall);
+
+  peer.on('error', err => {
+    console.error('PeerJS error:', err);
+    if (err.type === 'unavailable-id') {
+      $('peer-status').textContent = '⚠️ ID in use — retrying...';
+      setTimeout(() => initPeer(), 3000);
+    }
+  });
+
+  peer.on('disconnected', () => {
+    $('peer-status').textContent = '⚪ Reconnecting...';
+    setTimeout(() => { if (peer && !peer.destroyed) peer.reconnect(); }, 2000);
+  });
+}
+
+function connectToPeer(toUid, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    const existing = peerConnections[toUid];
+    if (existing && existing.open) return resolve(existing);
+    if (existing && !existing.open) delete peerConnections[toUid];
+
+    if (!peer || peer.destroyed) return reject(new Error('Peer connection is not ready'));
+
+    const conn = peer.connect('u_' + toUid, { reliable: true });
+    const timer = setTimeout(() => {
+      try { conn.close(); } catch {}
+      reject(new Error('Connection timed out'));
+    }, timeoutMs);
+
+    conn.on('open', () => {
+      clearTimeout(timer);
+      peerConnections[toUid] = conn;
+      conn.on('data', data => handleIncomingData(toUid, data));
+      resolve(conn);
+    });
+    conn.on('error', err => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+async function sendControlPacket(toUid, packet) {
+  try {
+    const conn = await connectToPeer(toUid, 2500);
+    conn.send(packet);
+  } catch {
+    try {
+      await db.ref(`messages/${toUid}`).push(packet);
+    } catch {}
+  }
+}
+
+// ---------- Add Contact & Friend Requests ----------
+$('btn-open-add-contact').onclick = () => {
+  $('add-username-input').value = '';
+  $('add-contact-modal').classList.add('active');
+  $('add-username-input').focus();
+};
+$('btn-close-add').onclick = () => $('add-contact-modal').classList.remove('active');
+
+$('btn-open-requests').onclick = () => $('requests-modal').classList.add('active');
+$('btn-close-requests').onclick = () => $('requests-modal').classList.remove('active');
+
+$('btn-send-request').onclick = async () => {
+  const targetUsername = normalizeUsername($('add-username-input').value);
+  if (!isValidUsername(targetUsername)) {
+    return toast('Please enter a valid username (a-z, 0-9, _).');
+  }
+  if (targetUsername === currentUsername) {
+    return toast('You cannot add your own username.');
+  }
+
+  const snap = await db.ref(`usernames/${targetUsername}`).once('value');
+  const targetUid = snap.val();
+  if (!targetUid) return toast('No user found with this username.');
+
+  if (contactsMap[targetUid]) {
+    return toast('This user is already in your contacts.');
+  }
+
+  await db.ref(`friendRequests/${targetUid}/${currentUid}`).set({
+    from_uid: currentUid,
+    from_name: currentName,
+    from_username: currentUsername,
+    timestamp: Date.now()
+  });
+
+  $('add-contact-modal').classList.remove('active');
+  toast(`Contact request sent to @${targetUsername}.`);
+};
+
+function watchFriendRequests() {
+  db.ref(`friendRequests/${currentUid}`).on('value', snap => {
+    const reqs = snap.val() || {};
+    const entries = Object.values(reqs);
+    const badge = $('req-badge');
+    badge.textContent = entries.length;
+    badge.classList.toggle('hidden', entries.length === 0);
+
+    const list = $('request-list');
+    list.innerHTML = '';
+
+    if (!entries.length) {
+      list.innerHTML = '<div class="empty-state">No pending requests</div>';
+      return;
+    }
+
+    entries.forEach(req => {
+      const div = document.createElement('div');
+      div.className = 'request-item';
+      div.innerHTML = `
+        <div>
+          <div style="font-weight:700;font-size:14px;">${escapeHtml(req.from_name || 'User')}</div>
+          <div style="color:var(--muted);font-size:12px;">@${escapeHtml(req.from_username || '')}</div>
+        </div>
+        <div class="request-actions">
+          <button class="btn success sm" data-accept="${escapeHtml(req.from_uid)}">Accept</button>
+          <button class="btn danger sm" data-decline="${escapeHtml(req.from_uid)}">Decline</button>
+        </div>
+      `;
+      div.querySelector('[data-accept]').onclick = () => acceptRequest(req);
+      div.querySelector('[data-decline]').onclick = () => declineRequest(req.from_uid);
+      list.appendChild(div);
+    });
+  });
+}
+
+async function acceptRequest(req) {
+  const fromUid = req.from_uid;
+  const now = Date.now();
+
+  const senderSnap = await db.ref(`users/${fromUid}`).once('value');
+  const sender = senderSnap.val() || {};
+
+  await db.ref(`contacts/${currentUid}/${fromUid}`).set({
+    name: sender.name || req.from_name || fromUid,
+    username: sender.username || req.from_username || '',
+    addedAt: now
+  });
+
+  await db.ref(`contacts/${fromUid}/${currentUid}`).set({
+    name: currentName,
+    username: currentUsername,
+    addedAt: now
+  });
+
+  await db.ref(`friendRequests/${currentUid}/${fromUid}`).remove();
+  toast(`${sender.name || req.from_name || 'User'} has been added to your contacts.`);
+}
+
+async function declineRequest(fromUid) {
+  await db.ref(`friendRequests/${currentUid}/${fromUid}`).remove();
+  toast('Request declined.');
+}
+
+// ---------- Contacts (ONLY accepted contacts) ----------
+function watchContacts() {
+  db.ref(`contacts/${currentUid}`).on('value', snap => {
+    contactsMap = snap.val() || {};
+    renderContactsList();
+  });
+}
+
+function renderContactsList() {
+  const list = $('contact-list');
+  if (!list) return;
+  list.innerHTML = '';
+
+  const entries = Object.entries(contactsMap)
+    .filter(([uid]) => uid !== currentUid)
+    .sort((a, b) => (a[1].name || '').localeCompare(b[1].name || ''));
+
+  if (!entries.length) {
+    list.innerHTML = '<div class="empty-state">No contacts yet.<br/>Click "+ Add Contact" to add someone by username.</div>';
+    return;
+  }
+
+  entries.forEach(([uid, info]) => {
+    const live = usersCache[uid] || {};
+    const displayName = live.name || info.name || uid;
+    const uname = live.username || info.username || '';
+    const online = Boolean(live.online);
+
+    const li = document.createElement('li');
+    li.className = 'contact' + (currentChatUid === uid ? ' active' : '');
+    li.innerHTML = `
+      <div class="avatar">${escapeHtml(initials(displayName))}</div>
+      <div class="contact-info">
+        <div class="contact-name">${escapeHtml(displayName)}</div>
+        <div class="contact-sub">
+          <span class="dot ${online ? 'green' : 'gray'}"></span>
+          <span>${uname ? '@' + escapeHtml(uname) : (online ? 'Online' : 'Offline')}</span>
+        </div>
+      </div>
+    `;
+    li.onclick = () => openChat(uid, displayName, uname);
+    list.appendChild(li);
+  });
+}
+
+function updateChatHeaderStatus() {
+  if (!currentChatUid) return;
+  const live = usersCache[currentChatUid] || {};
+  const uname = live.username || currentChatUsername || '';
+  const status = live.online ? '🟢 Online' : '⚪ Offline';
+  $('chat-sub').textContent = uname ? `@${uname} • ${status}` : status;
+}
+
+// ---------- Chat Menu: Clear All & Export ----------
+$('btn-chat-menu').onclick = e => {
+  e.stopPropagation();
+  if (!currentChatUid) return toast('Please select a contact first.');
+  $('chat-menu-dropdown').classList.toggle('active');
+};
+
+$('btn-clear-chat').onclick = async () => {
+  $('chat-menu-dropdown').classList.remove('active');
+  if (!currentChatUid) return toast('Please select a contact first.');
+  if (!confirm(`Clear all messages with ${currentChatName}?`)) return;
+
+  await db.ref(`history/${currentUid}/${currentChatUid}`).remove();
+  currentMessages = {};
+  $('chat-messages').innerHTML = '';
+  toast('All chat messages cleared.');
+};
+
+$('btn-export-chat').onclick = () => {
+  $('chat-menu-dropdown').classList.remove('active');
+  if (!currentChatUid) return toast('Please select a contact first.');
+
+  const list = Object.values(currentMessages).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+  if (!list.length) return toast('No messages to export.');
+
+  const lines = [
+    `P2P Messenger Chat Export`,
+    `Contact: ${currentChatName}${currentChatUsername ? ` (@${currentChatUsername})` : ''}`,
+    `Exported at: ${new Date().toLocaleString()}`,
+    `----------------------------------------`
+  ];
+
+  list.forEach(m => {
+    if (m.deleted) return;
+    const dt = new Date(m.timestamp || Date.now()).toLocaleString();
+    if (m.kind === 'call') {
+      lines.push(`[${dt}] ${m.text}`);
+    } else {
+      const tag = m.edited ? ' (edited)' : '';
+      lines.push(`[${dt}] ${m.from_name || 'User'}: ${m.text}${tag}`);
+    }
+  });
+
+  const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `chat_${(currentChatUsername || currentChatName || 'export').replace(/[^a-z0-9_-]/gi, '_')}.txt`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  toast('Chat exported successfully.');
+};
+
+// ---------- Chat, Seen Receipts, Edit & Permanent Delete ----------
+function openChat(uid, name, username = '') {
+  currentChatUid = uid;
+  currentChatName = name;
+  currentChatUsername = username;
+  currentMessages = {};
+
+  $('chat-title').textContent = name;
+  updateChatHeaderStatus();
+  $('chat-messages').innerHTML = '';
+  renderContactsList();
+  setMobileChatOpen(true);
+  $('message-input').focus();
+
+  if (historyRef) { historyRef.off(); historyRef = null; }
+  historyRef = db.ref(`history/${currentUid}/${uid}`);
+
+  historyRef.on('child_added', snap => {
+    const msg = { key: snap.key, ...snap.val() };
+    if (msg.deleted) {
+      snap.ref.remove().catch(() => {});
+      return;
+    }
+    currentMessages[snap.key] = msg;
+    upsertMessageBubble(msg);
+    if (msg.kind !== 'call' && msg.from_uid !== currentUid && !msg.seenAt) {
+      markMessageAsSeen(msg);
+    }
+  });
+
+  historyRef.on('child_changed', snap => {
+    const msg = { key: snap.key, ...snap.val() };
+    if (msg.deleted) {
+      delete currentMessages[snap.key];
+      const el = document.getElementById('msg_' + snap.key);
+      if (el) el.remove();
+      snap.ref.remove().catch(() => {});
+      return;
+    }
+    currentMessages[snap.key] = msg;
+    upsertMessageBubble(msg);
+  });
+
+  historyRef.on('child_removed', snap => {
+    delete currentMessages[snap.key];
+    const el = document.getElementById('msg_' + snap.key);
+    if (el) el.remove();
+  });
+}
+
+$('btn-back').onclick = () => {
+  setMobileChatOpen(false);
+  currentChatUid = null;
+};
+
+window.addEventListener('focus', () => {
+  if (!currentChatUid || document.hidden) return;
+  document.querySelectorAll('.msg.theirs[data-unseen="1"]').forEach(el => {
+    markMessageAsSeen({
+      key: el.dataset.key,
+      msgId: el.dataset.msgId,
+      from_uid: currentChatUid
+    });
+  });
+});
+
+$('btn-send').onclick = sendMessage;
+$('message-input').addEventListener('keydown', e => {
+  if (e.key === 'Enter') sendMessage();
+});
+
+async function sendMessage() {
+  if (!currentChatUid) return toast('Please select a contact first.');
+  if (!contactsMap[currentChatUid]) return toast('You can only message accepted contacts.');
+
+  const input = $('message-input');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+
+  const msgId = `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const msg = {
+    msgId,
+    from_uid: currentUid,
+    from_name: currentName,
+    text,
+    timestamp: Date.now(),
+    delivered: false,
+    seenAt: null,
+    edited: false,
+    deleted: false
+  };
+
+  const histEntryRef = await db.ref(`history/${currentUid}/${currentChatUid}`).push(msg);
+
+  try {
+    const conn = await connectToPeer(currentChatUid, 3000);
+    conn.send({ type: 'message', ...msg });
+    await histEntryRef.update({ delivered: true });
+  } catch {
+    try {
+      await db.ref(`messages/${currentChatUid}`).push({ ...msg, type: 'message' });
+    } catch (dbErr) {
+      console.error('Fallback save failed:', dbErr);
+    }
+  }
+}
+
+// Message Action Modal (Edit / Delete)
+$('btn-close-msg-action').onclick = () => $('msg-action-modal').classList.remove('active');
+$('btn-close-edit-msg').onclick = () => $('edit-msg-modal').classList.remove('active');
+
+function openMessageActionModal(msg) {
+  selectedMsg = msg;
+  if (msg.seenAt) {
+    $('msg-action-info').textContent = formatSeenInfo(msg.seenAt);
+  } else {
+    $('msg-action-info').textContent = msg.delivered ? 'Delivered — not seen yet' : 'Sent — waiting for delivery';
+  }
+  $('btn-msg-edit').style.display = 'block';
+  $('msg-action-modal').classList.add('active');
+}
+
+$('btn-msg-edit').onclick = () => {
+  if (!selectedMsg || !currentChatUid) return;
+  $('msg-action-modal').classList.remove('active');
+  $('edit-msg-input').value = selectedMsg.text || '';
+  $('edit-msg-modal').classList.add('active');
+  $('edit-msg-input').focus();
+};
+
+$('btn-save-edit-msg').onclick = async () => {
+  if (!selectedMsg || !currentChatUid) return;
+  const newText = $('edit-msg-input').value.trim();
+  if (!newText) return toast('Message cannot be empty.');
+
+  const editedAt = Date.now();
+  await db.ref(`history/${currentUid}/${currentChatUid}/${selectedMsg.key}`).update({
+    text: newText,
+    edited: true,
+    editedAt
+  });
+
+  await sendControlPacket(currentChatUid, {
+    type: 'edit',
+    by_uid: currentUid,
+    msgId: selectedMsg.msgId,
+    text: newText,
+    editedAt
+  });
+
+  $('edit-msg-modal').classList.remove('active');
+  toast('Message updated.');
+};
+
+$('btn-msg-delete').onclick = async () => {
+  if (!selectedMsg || !currentChatUid) return;
+  $('msg-action-modal').classList.remove('active');
+
+  if (selectedMsg.key) {
+    await db.ref(`history/${currentUid}/${currentChatUid}/${selectedMsg.key}`).remove();
+    delete currentMessages[selectedMsg.key];
+    const el = document.getElementById('msg_' + selectedMsg.key);
+    if (el) el.remove();
+  }
+
+  await sendControlPacket(currentChatUid, {
+    type: 'delete',
+    by_uid: currentUid,
+    msgId: selectedMsg.msgId
+  });
+
+  toast('Message deleted.');
+};
+
+async function applyEditMessage(senderUid, msgId, newText, editedAt) {
+  if (!msgId) return;
+  const snap = await db.ref(`history/${currentUid}/${senderUid}`)
+    .orderByChild('msgId')
+    .equalTo(msgId)
+    .once('value');
+  snap.forEach(child => {
+    child.ref.update({ text: newText, edited: true, editedAt }).catch(() => {});
+  });
+}
+
+async function applyDeleteMessage(senderUid, msgId) {
+  if (!msgId) return;
+  const snap = await db.ref(`history/${currentUid}/${senderUid}`)
+    .orderByChild('msgId')
+    .equalTo(msgId)
+    .once('value');
+  snap.forEach(child => {
+    delete currentMessages[child.key];
+    const el = document.getElementById('msg_' + child.key);
+    if (el) el.remove();
+    child.ref.remove().catch(() => {});
+  });
+}
+
+async function markMessageAsSeen(msg) {
+  if (!msg || !msg.msgId || !msg.from_uid) return;
+  const seenAt = Date.now();
+
+  if (msg.key) {
+    db.ref(`history/${currentUid}/${msg.from_uid}/${msg.key}/seenAt`).set(seenAt).catch(() => {});
+  }
+
+  if (sentSeenAckIds.has(msg.msgId)) return;
+  sentSeenAckIds.add(msg.msgId);
+
+  await sendControlPacket(msg.from_uid, {
+    type: 'seen',
+    msgId: msg.msgId,
+    by_uid: currentUid,
+    seenAt
+  });
+}
+
+async function applySeenReceipt(senderUid, msgId, seenAt) {
+  if (!msgId) return;
+  const snap = await db.ref(`history/${currentUid}/${senderUid}`)
+    .orderByChild('msgId')
+    .equalTo(msgId)
+    .once('value');
+
+  snap.forEach(child => {
+    const curr = child.val()?.seenAt;
+    if (!curr || seenAt < curr) {
+      child.ref.update({ seenAt, delivered: true }).catch(() => {});
+    }
+  });
+}
+
+function handleIncomingData(fromUid, data) {
+  if (!data) return;
+
+  if (data.type === 'seen') {
+    applySeenReceipt(fromUid, data.msgId, data.seenAt || Date.now());
+    return;
+  }
+  if (data.type === 'edit') {
+    applyEditMessage(fromUid, data.msgId, data.text, data.editedAt || Date.now());
+    return;
+  }
+  if (data.type === 'delete') {
+    applyDeleteMessage(fromUid, data.msgId);
+    return;
+  }
+  if (data.type !== 'message') return;
+
+  const incomingMsg = {
+    msgId: data.msgId || `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    from_uid: fromUid,
+    from_name: data.from_name,
+    text: data.text,
+    timestamp: data.timestamp || Date.now(),
+    delivered: true,
+    seenAt: null,
+    edited: false,
+    deleted: false
+  };
+
+  db.ref(`history/${currentUid}/${fromUid}`).push(incomingMsg);
+
+  if (currentChatUid === fromUid && !document.hidden) {
+    markMessageAsSeen(incomingMsg);
+  } else {
+    notify(`${data.from_name}: ${data.text}`);
+  }
+}
+
+function watchIncomingMessages() {
+  db.ref(`messages/${currentUid}`).on('child_added', snap => {
+    const payload = snap.val();
+    snap.ref.remove().catch(() => {});
+    if (!payload) return;
+
+    if (payload.type === 'seen') {
+      applySeenReceipt(payload.by_uid, payload.msgId, payload.seenAt || Date.now());
+      return;
+    }
+    if (payload.type === 'edit') {
+      applyEditMessage(payload.by_uid, payload.msgId, payload.text, payload.editedAt || Date.now());
+      return;
+    }
+    if (payload.type === 'delete') {
+      applyDeleteMessage(payload.by_uid, payload.msgId);
+      return;
+    }
+
+    const msg = {
+      msgId: payload.msgId || `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      from_uid: payload.from_uid,
+      from_name: payload.from_name,
+      text: payload.text,
+      timestamp: payload.timestamp || Date.now(),
+      delivered: true,
+      seenAt: null,
+      edited: false,
+      deleted: false
+    };
+
+    db.ref(`history/${currentUid}/${msg.from_uid}`).push(msg);
+
+    if (currentChatUid === msg.from_uid && !document.hidden) {
+      markMessageAsSeen(msg);
+    } else {
+      notify(`${msg.from_name}: ${msg.text}`);
+    }
+  });
+}
+
+function upsertMessageBubble(msg) {
+  const box = $('chat-messages');
+  const domId = 'msg_' + (msg.key || msg.msgId);
+
+  let div = document.getElementById(domId);
+  if (msg.deleted) {
+    if (div) div.remove();
+    return;
+  }
+
+  if (!div) {
+    div = document.createElement('div');
+    div.id = domId;
+    box.appendChild(div);
+  }
+
+  if (msg.kind === 'call') {
+    div.className = 'msg call-log' + (msg.missed ? ' missed' : '');
+    div.innerHTML = `${escapeHtml(msg.text)} • <span style="opacity:.75">${escapeHtml(formatTime(msg.timestamp))}</span>`;
+    div.onclick = null;
+    box.scrollTop = box.scrollHeight;
+    return;
+  }
+
+  const mine = msg.from_uid === currentUid;
+  div.className = 'msg ' + (mine ? 'mine' : 'theirs');
+  div.dataset.key = msg.key || '';
+  div.dataset.msgId = msg.msgId || '';
+  div.dataset.unseen = (!mine && !msg.seenAt) ? '1' : '0';
+
+  let statusHtml = '';
+  if (mine) {
+    const isSeen = Boolean(msg.seenAt);
+    const ticks = isSeen ? '✓✓' : (msg.delivered ? '✓✓' : '✓');
+    const seenText = isSeen ? formatSeenInfo(msg.seenAt) : (msg.delivered ? 'Delivered' : 'Sent');
+    statusHtml = `
+      <span class="seen-label">${escapeHtml(seenText)}</span>
+      <span class="ticks ${isSeen ? 'seen' : ''}">${ticks}</span>
+    `;
+  }
+
+  const editedHtml = msg.edited ? `<span style="opacity:.75">• edited</span>` : '';
+
+  div.innerHTML = `
+    <div>${escapeHtml(msg.text)}</div>
+    <div class="msg-meta">
+      ${editedHtml}
+      <span>${escapeHtml(formatTime(msg.timestamp))}</span>
+      ${statusHtml}
+    </div>
+  `;
+
+  div.onclick = () => {
+    if (!mine) return;
+    openMessageActionModal(msg);
+  };
+
+  box.scrollTop = box.scrollHeight;
+}
+
+// ---------- In-Chat Call Logs ----------
+async function logCallInHistory(peerUid, text, missed = false) {
+  if (!peerUid) return;
+  try {
+    await db.ref(`history/${currentUid}/${peerUid}`).push({
+      kind: 'call',
+      missed,
+      from_uid: currentUid,
+      from_name: currentName,
+      text,
+      timestamp: Date.now()
+    });
+  } catch (e) {
+    console.error('Failed to log call:', e);
+  }
+}
+
+// ---------- Calls ----------
+$('btn-call').onclick = startCall;
+
+async function startCall() {
+  if (!currentChatUid) return toast('Please select a contact first.');
+  if (callState !== 'idle') return toast('You are already in a call.');
+
+  try {
+    if (!localStream) localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch { return toast('Microphone permission is required.'); }
+
+  currentCallPeerUid = currentChatUid;
+  currentCallPeerName = currentChatName;
+  remoteStreamReceived = false;
+  callStartedAt = null;
+  callLoggedForSession = false;
+
+  try {
+    await connectToPeer(currentChatUid, 4000);
+  } catch {
+    await recordMissedCall(currentChatUid);
+    await logCallInHistory(currentChatUid, `📵 Missed outgoing call to ${currentChatName}`, true);
+    toast('User is offline — missed-call alert sent.');
+    return;
+  }
+
+  callState = 'calling';
+  const call = peer.call('u_' + currentChatUid, localStream);
+  currentCall = call;
+
+  showCallModal('calling', currentChatName, 'Calling...');
+
+  call.on('stream', remote => {
+    remoteStreamReceived = true;
+    callState = 'in-call';
+    callStartedAt = Date.now();
+    $('remote-audio').srcObject = remote;
+    $('call-status').textContent = '🔊 In call';
+  });
+
+  call.on('close', () => endCall());
+  call.on('error', err => {
+    console.error('Call error:', err);
+    endCall();
+  });
+
+  callTimeoutId = setTimeout(() => {
+    if (!remoteStreamReceived) {
+      recordMissedCall(currentCallPeerUid);
+      endCall();
+    }
+  }, 30000);
+}
+
+function handleIncomingCall(call) {
+  const remoteUid = call.peer.replace('u_', '');
+  if (callState !== 'idle') { call.close(); return; }
+
+  pendingIncomingCall = call;
+  pendingIncomingFrom = remoteUid;
+  callState = 'incoming';
+  callStartedAt = null;
+  callLoggedForSession = false;
+
+  db.ref(`users/${remoteUid}`).once('value').then(snap => {
+    pendingIncomingName = snap.val()?.name || remoteUid;
+    showCallModal('incoming', pendingIncomingName, '📞 Incoming call');
+  });
+
+  call.on('close', () => {
+    if (callState === 'incoming') {
+      logCallInHistory(remoteUid, `📵 Missed call from ${pendingIncomingName || 'Unknown'}`, true);
+      pendingIncomingCall = null;
+      pendingIncomingFrom = null;
+      pendingIncomingName = null;
+      callState = 'idle';
+      $('call-modal').classList.remove('active');
+    }
+  });
+}
+
+$('btn-accept').onclick = async () => {
+  if (!pendingIncomingCall) return;
+  try {
+    if (!localStream) localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    toast('Microphone permission is required.');
+    pendingIncomingCall.close();
+    return;
+  }
+
+  currentCall = pendingIncomingCall;
+  currentCallPeerUid = pendingIncomingFrom;
+  currentCallPeerName = pendingIncomingName;
+  remoteStreamReceived = false;
+  callState = 'in-call';
+
+  currentCall.answer(localStream);
+
+  currentCall.on('stream', remote => {
+    remoteStreamReceived = true;
+    callStartedAt = Date.now();
+    $('remote-audio').srcObject = remote;
+    $('call-status').textContent = '🔊 In call';
+  });
+  currentCall.on('close', () => endCall());
+
+  $('btn-accept').style.display = 'none';
+  $('btn-reject').style.display = 'none';
+  $('btn-hangup').style.display = 'inline-block';
+  $('call-status').textContent = '🔊 Connecting...';
+
+  pendingIncomingCall = null;
+};
+
+$('btn-reject').onclick = () => {
+  if (pendingIncomingFrom) {
+    logCallInHistory(pendingIncomingFrom, `📵 Declined call from ${pendingIncomingName || 'Unknown'}`, true);
+  }
+  if (pendingIncomingCall) {
+    try { pendingIncomingCall.close(); } catch {}
+    pendingIncomingCall = null;
+  }
+  pendingIncomingFrom = null;
+  pendingIncomingName = null;
+  callState = 'idle';
+  $('call-modal').classList.remove('active');
+};
+
+$('btn-hangup').onclick = () => endCall();
+
+function showCallModal(state, name, status) {
+  $('call-modal').classList.add('active');
+  $('call-peer-name').textContent = name;
+  $('call-status').textContent = status;
+  $('btn-accept').style.display = state === 'incoming' ? 'inline-block' : 'none';
+  $('btn-reject').style.display = state === 'incoming' ? 'inline-block' : 'none';
+  $('btn-hangup').style.display = state !== 'incoming' ? 'inline-block' : 'none';
+}
+
+function endCall() {
+  if (currentCallPeerUid && !callLoggedForSession) {
+    callLoggedForSession = true;
+    if (remoteStreamReceived && callStartedAt) {
+      const durationSec = (Date.now() - callStartedAt) / 1000;
+      logCallInHistory(currentCallPeerUid, `📞 Voice call • ${formatDuration(durationSec)}`, false);
+    } else if (callState === 'calling') {
+      recordMissedCall(currentCallPeerUid);
+      logCallInHistory(currentCallPeerUid, `📵 Missed outgoing call to ${currentCallPeerName || 'User'}`, true);
+    }
+  }
+
+  callState = 'idle';
+  if (callTimeoutId) { clearTimeout(callTimeoutId); callTimeoutId = null; }
+
+  if (currentCall) {
+    try { currentCall.removeAllListeners?.(); } catch {}
+    try { currentCall.close(); } catch {}
+    currentCall = null;
+  }
+  if (pendingIncomingCall) {
+    try { pendingIncomingCall.removeAllListeners?.(); } catch {}
+    try { pendingIncomingCall.close(); } catch {}
+    pendingIncomingCall = null;
+  }
+
+  $('remote-audio').srcObject = null;
+  $('call-modal').classList.remove('active');
+  currentCallPeerUid = null;
+  currentCallPeerName = null;
+  pendingIncomingFrom = null;
+  pendingIncomingName = null;
+  remoteStreamReceived = false;
+  callStartedAt = null;
+}
+
+async function recordMissedCall(toUid) {
+  if (!toUid) return;
+  try {
+    await db.ref(`calls/${toUid}`).push({
+      from_uid: currentUid,
+      from_name: currentName,
+      timestamp: Date.now()
+    });
+  } catch (e) { console.error('recordMissedCall failed:', e); }
+}
+
+function watchMissedCalls() {
+  db.ref(`calls/${currentUid}`).on('child_added', snap => {
+    const c = snap.val();
+    snap.ref.remove().catch(() => {});
+    if (c.from_uid) {
+      logCallInHistory(c.from_uid, `📵 Missed call from ${c.from_name || 'Unknown'}`, true);
+    }
+    notify(`📞 Missed call from ${c.from_name || 'Unknown'}`);
+  });
+}
+
+// ---------- Notification ----------
+function requestNotificationPermission() {
+  if ('Notification' in window && Notification.permission === 'default') {
+    Notification.requestPermission();
+  }
+}

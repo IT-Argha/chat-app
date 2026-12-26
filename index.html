@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>P2P Messenger</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-2: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --success: #16a34a;
+      --danger: #dc2626;
+      --seen: #38bdf8;
+    }
+
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 0; }
+    html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+
+    /* Auth Screen */
+    #auth-screen {
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: radial-gradient(circle at top, #172554 0%, var(--bg) 60%);
+    }
+    .auth-card {
+      width: 100%;
+      max-width: 400px;
+      background: rgba(17, 24, 39, 0.92);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 26px;
+      box-shadow: 0 20px 50px rgba(0,0,0,.45);
+      backdrop-filter: blur(12px);
+    }
+    .auth-brand { text-align: center; margin-bottom: 20px; }
+    .auth-brand h2 { font-size: 24px; letter-spacing: -0.3px; }
+    .auth-brand p { color: var(--muted); font-size: 13px; margin-top: 4px; }
+
+    .auth-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      background: var(--bg);
+      padding: 4px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      margin-bottom: 18px;
+    }
+    .auth-tab {
+      padding: 10px;
+      border: 0;
+      border-radius: 9px;
+      background: transparent;
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+      transition: .2s;
+    }
+    .auth-tab.active { background: var(--primary); color: #fff; }
+
+    .auth-form { display: none; flex-direction: column; gap: 12px; }
+    .auth-form.active { display: flex; }
+
+    .input {
+      width: 100%;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+    }
+    .input:focus { outline: none; border-color: var(--primary); }
+
+    .btn {
+      padding: 11px 16px;
+      border-radius: 10px;
+      border: 0;
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+      transition: .15s;
+      color: #fff;
+      background: var(--primary);
+    }
+    .btn:hover { background: var(--primary-hover); }
+    .btn.success { background: var(--success); }
+    .btn.success:hover { background: #15803d; }
+    .btn.danger { background: var(--danger); }
+    .btn.danger:hover { background: #b91c1c; }
+    .btn.ghost { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); }
+    .btn.ghost:hover { background: #2d3d54; }
+    .btn.sm { padding: 7px 11px; font-size: 12px; border-radius: 8px; }
+
+    #auth-error { color: #f87171; font-size: 13px; margin-top: 12px; text-align: center; min-height: 18px; }
+
+    /* App Layout */
+    #app-screen { display: none; height: 100dvh; width: 100%; overflow: hidden; }
+    #app-screen.active { display: flex; }
+
+    #sidebar {
+      width: 340px;
+      max-width: 100vw;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+
+    #my-info {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .my-meta { min-width: 0; }
+    .my-meta b { display: block; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .my-meta span { font-size: 12px; color: var(--muted); }
+
+    .sidebar-actions {
+      padding: 12px 16px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .badge-btn { position: relative; display: flex; align-items: center; justify-content: center; gap: 6px; }
+    .badge {
+      background: var(--danger);
+      color: #fff;
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-weight: 700;
+    }
+    .badge.hidden { display: none; }
+
+    #peer-status { padding: 8px 16px; font-size: 12px; color: var(--muted); border-bottom: 1px solid rgba(51,65,85,.5); }
+    .section-title { padding: 12px 16px 6px; font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: .6px; font-weight: 700; }
+
+    #contact-list { list-style: none; overflow-y: auto; flex: 1; padding: 6px 8px; }
+    .contact {
+      padding: 11px 12px;
+      border-radius: 12px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      transition: .15s;
+      margin-bottom: 4px;
+    }
+    .contact:hover, .contact.active { background: var(--panel-2); }
+    .avatar {
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #2563eb, #0ea5e9);
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 14px;
+      flex-shrink: 0;
+    }
+    .contact-info { min-width: 0; flex: 1; }
+    .contact-name { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .contact-sub { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+    .dot.green { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
+    .dot.gray { background: #64748b; }
+    .empty-state { padding: 24px 16px; text-align: center; color: var(--muted); font-size: 13px; line-height: 1.5; }
+
+    /* Chat Area */
+    #main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--bg); }
+    #chat-header {
+      padding: 12px 16px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .chat-header-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .chat-header-right { display: flex; align-items: center; gap: 8px; position: relative; }
+    #btn-back { display: none; padding: 7px 10px; }
+    #chat-title { font-weight: 700; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #chat-sub { font-size: 12px; color: var(--muted); }
+
+    /* Dropdown Menu */
+    .dropdown {
+      position: absolute;
+      top: 40px;
+      right: 0;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      min-width: 165px;
+      box-shadow: 0 12px 30px rgba(0,0,0,.45);
+      display: none;
+      flex-direction: column;
+      overflow: hidden;
+      z-index: 500;
+    }
+    .dropdown.active { display: flex; }
+    .dropdown button {
+      background: transparent;
+      border: 0;
+      color: var(--text);
+      padding: 11px 14px;
+      text-align: left;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .dropdown button:hover { background: #334155; }
+    .dropdown button.danger-text { color: #f87171; }
+
+    #chat-messages {
+      flex: 1;
+      padding: 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .msg {
+      padding: 10px 14px;
+      border-radius: 14px;
+      max-width: min(78%, 520px);
+      word-break: break-word;
+      font-size: 14px;
+      line-height: 1.45;
+      cursor: pointer;
+      transition: transform .1s;
+    }
+    .msg:active { transform: scale(0.99); }
+    .msg.mine { background: var(--primary); align-self: flex-end; border-bottom-right-radius: 4px; }
+    .msg.theirs { background: var(--panel-2); align-self: flex-start; border-bottom-left-radius: 4px; }
+    .msg.call-log {
+      align-self: center;
+      background: rgba(30, 41, 59, 0.9);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 7px 14px;
+      font-size: 12px;
+      color: #cbd5e1;
+      max-width: 92%;
+      cursor: default;
+    }
+    .msg.call-log.missed { border-color: rgba(248, 113, 113, 0.45); color: #fca5a5; }
+    .msg-meta {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 5px;
+      opacity: .85;
+      font-size: 11px;
+      margin-top: 4px;
+    }
+    .ticks { font-weight: 700; letter-spacing: -2px; color: rgba(255,255,255,.78); }
+    .ticks.seen { color: var(--seen); }
+    .seen-label { font-size: 10px; opacity: .9; }
+
+    #chat-input-bar {
+      display: flex;
+      gap: 8px;
+      padding: 12px 14px calc(12px + env(safe-area-inset-bottom));
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+    }
+    #message-input { flex: 1; min-width: 0; }
+
+    /* Modals */
+    .modal {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,.78);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      z-index: 1000;
+    }
+    .modal.active { display: flex; }
+    .modal-box {
+      width: 100%;
+      max-width: 420px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px;
+      box-shadow: 0 18px 50px rgba(0,0,0,.55);
+      max-height: 85dvh;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .modal-head { display: flex; justify-content: space-between; align-items: center; }
+    .modal-head h3 { font-size: 17px; }
+    .request-list { overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+    .request-item {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .request-actions { display: flex; gap: 6px; flex-shrink: 0; }
+    .action-stack { display: flex; flex-direction: column; gap: 8px; }
+
+    /* Call Modal */
+    .call-box { text-align: center; padding: 30px 22px; }
+    #call-peer-name { font-size: 20px; }
+    #call-status { color: var(--muted); font-size: 14px; }
+    .call-actions { display: flex; gap: 10px; justify-content: center; margin-top: 8px; }
+    .call-actions button { display: none; }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: calc(20px + env(safe-area-inset-bottom));
+      right: 20px;
+      left: 20px;
+      margin: 0 auto;
+      max-width: 360px;
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 12px 16px;
+      border-radius: 10px;
+      border-left: 4px solid var(--primary);
+      box-shadow: 0 10px 30px rgba(0,0,0,.45);
+      z-index: 2000;
+      font-size: 14px;
+    }
+
+    /* Mobile Responsive */
+    @media (max-width: 768px) {
+      #sidebar { width: 100%; border-right: 0; }
+      #main { display: none; width: 100%; }
+      #app-screen.chat-open #sidebar { display: none; }
+      #app-screen.chat-open #main { display: flex; }
+      #btn-back { display: inline-flex; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Auth Screen (Separate Login & Sign Up) -->
+  <div id="auth-screen">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <h2>💬 P2P Messenger</h2>
+        <p>Connect using your unique username</p>
+      </div>
+
+      <div class="auth-tabs">
+        <button id="tab-login" class="auth-tab active" type="button">Login</button>
+        <button id="tab-signup" class="auth-tab" type="button">Sign Up</button>
+      </div>
+
+      <form id="form-login" class="auth-form active">
+        <input id="login-email" class="input" type="email" placeholder="Email" autocomplete="email" required />
+        <input id="login-password" class="input" type="password" placeholder="Password" autocomplete="current-password" required />
+        <button id="btn-login" class="btn" type="submit">Login</button>
+      </form>
+
+      <form id="form-signup" class="auth-form">
+        <input id="signup-name" class="input" type="text" placeholder="Full Name" autocomplete="name" required />
+        <input id="signup-username" class="input" type="text" placeholder="Unique Username (e.g. argho_dev)" autocomplete="username" required />
+        <input id="signup-email" class="input" type="email" placeholder="Email" autocomplete="email" required />
+        <input id="signup-password" class="input" type="password" placeholder="Password (min 6 chars)" autocomplete="new-password" required />
+        <button id="btn-signup" class="btn success" type="submit">Create Account</button>
+      </form>
+
+      <p id="auth-error"></p>
+    </div>
+  </div>
+
+  <!-- App Screen -->
+  <div id="app-screen">
+    <aside id="sidebar">
+      <div id="my-info">
+        <div class="my-meta">
+          <b id="my-name">...</b>
+          <span id="my-username">@...</span>
+        </div>
+        <button id="btn-logout" class="btn danger sm" type="button">Logout</button>
+      </div>
+
+      <div class="sidebar-actions">
+        <button id="btn-open-add-contact" class="btn sm" type="button">+ Add Contact</button>
+        <button id="btn-open-requests" class="btn ghost sm badge-btn" type="button">
+          Requests <span id="req-badge" class="badge hidden">0</span>
+        </button>
+      </div>
+
+      <div id="peer-status">⚪ Connecting...</div>
+      <div class="section-title">Contacts</div>
+      <ul id="contact-list"></ul>
+    </aside>
+
+    <main id="main">
+      <div id="chat-header">
+        <div class="chat-header-left">
+          <button id="btn-back" class="btn ghost sm" type="button">←</button>
+          <div>
+            <div id="chat-title">Select a contact</div>
+            <div id="chat-sub">Click an accepted contact to chat</div>
+          </div>
+        </div>
+        <div class="chat-header-right">
+          <button id="btn-call" class="btn success sm" type="button">📞 Call</button>
+          <button id="btn-chat-menu" class="btn ghost sm" type="button" aria-label="Chat options">⋮</button>
+          <div id="chat-menu-dropdown" class="dropdown">
+            <button id="btn-export-chat" type="button">📥 Export Chat (.txt)</button>
+            <button id="btn-clear-chat" class="danger-text" type="button">🗑️ Clear All Chat</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="chat-messages"></div>
+
+      <div id="chat-input-bar">
+        <input id="message-input" class="input" placeholder="Type a message..." />
+        <button id="btn-send" class="btn" type="button">Send</button>
+      </div>
+    </main>
+  </div>
+
+  <!-- Add Contact Modal -->
+  <div id="add-contact-modal" class="modal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3>Add Contact by Username</h3>
+        <button id="btn-close-add" class="btn ghost sm" type="button">✕</button>
+      </div>
+      <input id="add-username-input" class="input" placeholder="Enter exact username (e.g. rahul_99)" />
+      <button id="btn-send-request" class="btn success" type="button">Send Friend Request</button>
+    </div>
+  </div>
+
+  <!-- Requests Modal -->
+  <div id="requests-modal" class="modal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3>Incoming Requests</h3>
+        <button id="btn-close-requests" class="btn ghost sm" type="button">✕</button>
+      </div>
+      <div id="request-list" class="request-list"></div>
+    </div>
+  </div>
+
+  <!-- Message Actions Modal (Edit / Delete / Info) -->
+  <div id="msg-action-modal" class="modal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3>Message Options</h3>
+        <button id="btn-close-msg-action" class="btn ghost sm" type="button">✕</button>
+      </div>
+      <p id="msg-action-info" style="font-size:13px;color:var(--muted);"></p>
+      <div class="action-stack">
+        <button id="btn-msg-edit" class="btn" type="button">✏️ Edit Message</button>
+        <button id="btn-msg-delete" class="btn danger" type="button">🗑️ Delete Message</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Message Modal -->
+  <div id="edit-msg-modal" class="modal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3>Edit Message</h3>
+        <button id="btn-close-edit-msg" class="btn ghost sm" type="button">✕</button>
+      </div>
+      <input id="edit-msg-input" class="input" placeholder="Update your message..." />
+      <button id="btn-save-edit-msg" class="btn success" type="button">Save Changes</button>
+    </div>
+  </div>
+
+  <!-- Call Modal -->
+  <div id="call-modal" class="modal">
+    <div class="modal-box call-box">
+      <h3 id="call-peer-name"></h3>
+      <p id="call-status"></p>
+      <div class="call-actions">
+        <button id="btn-accept" class="btn success" type="button">Accept</button>
+        <button id="btn-reject" class="btn danger" type="button">Reject</button>
+        <button id="btn-hangup" class="btn danger" type="button">Hang Up</button>
+      </div>
+    </div>
+  </div>
+
+  <audio id="remote-audio" autoplay playsinline></audio>
+
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-database-compat.js"></script>
+  <script src="firebase-config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
