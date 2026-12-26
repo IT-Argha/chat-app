@@ -354,7 +354,7 @@
     .call-actions { display: flex; gap: 12px; justify-content: center; margin-top: 6px; }
     .call-actions button { display: none; min-width: 118px; }
 
-    /* Proximity / Pocket Dim Overlay (disabled when loudspeaker is ON) */
+    /* Proximity / Pocket Dim Overlay */
     #proximity-overlay {
       position: fixed;
       inset: 0;
@@ -505,7 +505,7 @@
     </div>
   </div>
 
-  <!-- Message Actions Modal (Edit / Delete / Info) -->
+  <!-- Message Actions Modal -->
   <div id="msg-action-modal" class="modal">
     <div class="modal-box">
       <div class="modal-head">
@@ -541,8 +541,8 @@
       <div id="call-timer">00:00</div>
 
       <div class="call-controls">
-        <button id="btn-mute" class="btn ghost hidden" type="button">🎙️ Mute</button>
-        <button id="btn-speaker" class="btn ghost hidden" type="button">🔊 Speaker Off</button>
+        <button id="btn-mute" class="btn ghost" type="button">🎙️ Mute</button>
+        <button id="btn-speaker" class="btn ghost" type="button">🔊 Speaker Off</button>
       </div>
 
       <div class="call-actions">
@@ -553,7 +553,7 @@
     </div>
   </div>
 
-  <!-- Screen Dim Overlay (only active in earpiece mode if proximity sensor fires) -->
+  <!-- Screen Dim Overlay -->
   <div id="proximity-overlay">
     <div>Screen dimmed for call</div>
     <button id="btn-wake-screen" class="btn ghost sm" type="button">Tap to wake</button>
@@ -566,6 +566,6 @@
   <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-database-compat.js"></script>
   <script src="firebase-config.js"></script>
-  <script src="app.js"></script>
+  <script src="app.js?v=2"></script>
 </body>
 </html>
